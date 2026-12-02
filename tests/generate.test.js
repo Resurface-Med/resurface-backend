@@ -8,6 +8,7 @@ vi.mock("@supabase/supabase-js", () => ({
 }));
 
 const { POST, OPTIONS } = await import("../app/api/generate/route.js");
+const { resetProviderCool } = await import("../lib/gemini.js");
 
 // Guards the parts that protect the API key and the bill: authentication, the
 // CORS allowlist, and never echoing an upstream auth failure to the client.
@@ -40,6 +41,7 @@ beforeEach(() => {
   process.env.SUPABASE_ANON_KEY = "sb_publishable_test";
   process.env.ALLOWED_ORIGINS = `${ORIGIN},http://localhost:5173`;
   userId = "user-" + Math.random().toString(36).slice(2);
+  resetProviderCool();
   mockGetUser.mockImplementation(async (token) =>
     token === "good-token"
       ? { data: { user: { id: userId } }, error: null }
@@ -322,22 +324,20 @@ describe("free-tier quota handling", () => {
   beforeEach(() => { process.env.GEMINI_API_KEY = "gem-test"; });
   afterEach(() => { delete process.env.GEMINI_API_KEY; });
 
-  it("retries once when the shared per-minute quota is hit", async () => {
+  it("does not retry a 429 — that would burn the shared free-tier day budget", async () => {
     let call = 0;
     globalThis.fetch = vi.fn().mockImplementation(async () => {
       call += 1;
-      return call === 1
-        ? { ok: false, status: 429, json: async () => ({ error: { message: "quota" } }) }
-        : { ok: true, status: 200, json: async () => ({ output_text: JSON.stringify({ questions: ONE_Q }) }) };
+      return { ok: false, status: 429, json: async () => ({ error: { message: "quota" } }) };
     });
-    const res = await postThroughRetries(req());
-    expect(call).toBe(2);
-    expect(res.status).toBe(200);
+    const res = await POST(req());
+    expect(call).toBe(1);
+    expect(res.status).toBe(429);
   });
 
-  it("says what actually happened when the retry also fails", async () => {
+  it("says what actually happened when Google rate-limits", async () => {
     geminiReturns({ error: { message: "RESOURCE_EXHAUSTED" } }, false, 429);
-    const res = await postThroughRetries(req());
+    const res = await POST(req());
     const body = await res.json();
     expect(res.status).toBe(429);
     expect(body.error).toMatch(/generating at once/i);
@@ -402,12 +402,15 @@ describe("transient upstream failures", () => {
 });
 
 describe("daily cap", () => {
-  it("refuses the 31st generation in a day, one per minute so the minute limit never bites", async () => {
+  it("refuses the 31st successful generation in a day, one per minute so the minute limit never bites", async () => {
     process.env.GEMINI_API_KEY = "test-key";
     vi.useFakeTimers();
     const base = Date.UTC(2026, 9, 16, 9, 0, 0);
-    /* A quick, non-retryable answer from the model: the cap is what is under test. */
-    globalThis.fetch = vi.fn().mockResolvedValue({ ok: false, status: 400, json: async () => ({ error: { message: "bad" } }), text: async () => "bad" });
+    /* Only successful calls consume the day quota. */
+    globalThis.fetch = vi.fn().mockResolvedValue({
+      ok: true, status: 200,
+      json: async () => ({ output_text: JSON.stringify({ questions: ONE_Q }), usage: { total_tokens: 1 } }),
+    });
     for (let i = 0; i < 30; i++) {
       vi.setSystemTime(base + i * 61_000);
       const res = await POST(req());
@@ -421,6 +424,20 @@ describe("daily cap", () => {
     /* And the next day it is open again. */
     vi.setSystemTime(base + 25 * 60 * 60 * 1000);
     expect((await POST(req())).status).not.toBe(429);
+    delete process.env.GEMINI_API_KEY;
+  });
+
+  it("a failed model call does not burn a daily slot", async () => {
+    process.env.GEMINI_API_KEY = "test-key";
+    vi.useFakeTimers();
+    const base = Date.UTC(2026, 9, 17, 9, 0, 0);
+    globalThis.fetch = vi.fn().mockResolvedValue({ ok: false, status: 400, json: async () => ({ error: { message: "bad" } }) });
+    for (let i = 0; i < 35; i++) {
+      vi.setSystemTime(base + i * 61_000);
+      const res = await POST(req());
+      expect(res.status).not.toBe(429);
+      expect(res.status).toBe(400);
+    }
     delete process.env.GEMINI_API_KEY;
   });
 });

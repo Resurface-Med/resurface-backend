@@ -1,4 +1,4 @@
-import { allowedOrigin, bearer, json, logUsage, preflight, rateLimited, takeQuota, verify } from "../../../lib/http.js";
+import { allowedOrigin, bearer, generationsToday, json, logUsage, peekQuota, preflight, rateLimited, takeQuota, verify } from "../../../lib/http.js";
 import { dropRepeats } from "../../../lib/dedupe.js";
 import { dropGiveaways } from "../../../lib/giveaway.js";
 import { dropLectureRefs } from "../../../lib/lectureRef.js";
@@ -183,7 +183,14 @@ export async function POST(req) {
     return json({ error: "Slow down — too many generations. Try again in a minute." }, 429, origin);
   }
   const perDay = PER_DAY_FOR.get(user.id) ?? MAX_PER_DAY;
-  if (!takeQuota("generate-day", user.id, perDay, 24 * 60 * 60 * 1000).allowed) {
+  /* Cap before the model runs, charge only after success (takeQuota below).
+     Postgres count is the durable source of truth across serverless instances;
+     in-memory peek catches bursts on this instance before logUsage lands. */
+  const usedToday = Math.max(
+    await generationsToday(token),
+    peekQuota("generate-day", user.id, perDay, 24 * 60 * 60 * 1000).used,
+  );
+  if (usedToday >= perDay) {
     return json({ error: `That's ${perDay} generations today, the daily limit. It resets tomorrow.` }, 429, origin);
   }
 
@@ -246,6 +253,8 @@ export async function POST(req) {
        old tab or something calling the API directly. */
     console.log(`generate n=${n}${asked !== n ? ` (asked ${asked})` : ""} avoid=${avoid.length} ${result.ok ? "ok" : result.status} ${Date.now() - started}ms`);
     if (!result.ok) return upstreamError(result, origin, json, "generating");
+
+    takeQuota("generate-day", user.id, perDay, 24 * 60 * 60 * 1000);
 
     // Awaited rather than left running: a serverless invocation can be torn
     // down the moment it replies, and a dropped write here would quietly
