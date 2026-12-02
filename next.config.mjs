@@ -1,5 +1,8 @@
 /** @type {import('next').NextConfig} */
 export default {
+  // Keep sharp out of the default serverless trace; MCP loads it only when
+  // an image upload tool runs (lib/mcp/shrink.js).
+  serverExternalPackages: ["sharp"],
   // api.tryresurface.com is not a page for people; keep it out of search so
   // it never competes with tryresurface.com for "Resurface" (2026-11-06).
   async headers() {

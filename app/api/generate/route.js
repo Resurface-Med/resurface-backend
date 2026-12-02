@@ -94,15 +94,31 @@ const EXISTING_MAX = 1000;
  * endpoint never have to deploy together, and the next provider is another
  * function in this file rather than a change in two repositories.
  */
+/* Cap pasted lecture text / base64 so a huge PDF cannot blow input tokens
+   or function memory. ~180k chars ≈ a long lecture with a few slides. */
+const MAX_TEXT_CHARS = 120_000;
+const MAX_B64_CHARS = 2_500_000;
+const MAX_BLOCKS = 40;
+
 function toGeminiInput(userContent) {
-  return userContent.map(block => {
-    if (block?.type === "text") return { type: "text", text: block.text };
+  let textLeft = MAX_TEXT_CHARS;
+  let b64Left = MAX_B64_CHARS;
+  return userContent.slice(0, MAX_BLOCKS).map(block => {
+    if (block?.type === "text") {
+      const raw = String(block.text || "");
+      const text = raw.length > textLeft ? raw.slice(0, textLeft) : raw;
+      textLeft = Math.max(0, textLeft - text.length);
+      return { type: "text", text };
+    }
 
     const src = block?.source;
     if (src?.type === "base64" && src.data) {
+      const data = String(src.data);
+      if (data.length > b64Left) return null;
+      b64Left -= data.length;
       return {
         type: block.type === "image" ? "image" : "document",
-        data: src.data,
+        data,
         mime_type: src.media_type,
       };
     }
@@ -241,6 +257,8 @@ export async function POST(req) {
           system: systemPrompt(n, avoid),
           input,
           schema: QUESTION_SCHEMA,
+          /* ~340 tokens/question measured; headroom for JSON wrapper. */
+          maxOutputTokens: Math.min(20_000, n * 400 + 800),
           timeoutMs: ATTEMPT_MS,
         })
       : await callAnthropic({ apiKey: anthropicKey, userContent, n, avoid });
