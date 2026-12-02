@@ -24,12 +24,10 @@ import { anonClient } from "../../../lib/http.js";
 export const dynamic = "force-dynamic";
 
 export async function GET(req) {
-  // Vercel sends this header on scheduled invocations when CRON_SECRET is set.
-  // Unset, the route stays open. It reads nothing and the only thing it writes
-  // is a timestamp it chooses itself, so the worst a stranger can do is keep
-  // the database awake and move that stamp forward, which is the job.
+  // Vercel sends Authorization: Bearer $CRON_SECRET on scheduled invocations.
+  // Require it — an open keepalive lets anyone bump the heartbeat stamp.
   const secret = process.env.CRON_SECRET;
-  if (secret && req.headers.get("authorization") !== `Bearer ${secret}`) {
+  if (!secret || req.headers.get("authorization") !== `Bearer ${secret}`) {
     return Response.json({ error: "Unauthorized" }, { status: 401 });
   }
 
