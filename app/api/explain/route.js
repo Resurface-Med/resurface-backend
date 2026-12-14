@@ -25,6 +25,7 @@ const DEFAULT_MODEL = "gemini-3.5-flash-lite";
 export const maxDuration = 30;
 
 const MAX_PER_WINDOW = 20;
+const MAX_NOTE_ASKS_PER_DAY = 60;
 /** How many free-text / pill asks a student gets on one bank question. */
 export const MAX_ASKS_PER_QUESTION = 10;
 
@@ -73,6 +74,14 @@ export async function POST(req) {
   catch { return json({ error: "Malformed request body." }, 400, origin); }
 
   if (body?.notes && typeof body.notes.passage === "string") {
+    /* A day's cap per person on asking about notes (2026-12-14), like the
+       per-question cap on the tutor. Same in-memory bucket, so it bounds a
+       busy instance rather than promising an exact number. */
+    const day = new Date().toISOString().slice(0, 10);
+    const quota = takeQuota("explain-notes", `${user.id}:${day}`, MAX_NOTE_ASKS_PER_DAY);
+    if (!quota.allowed) {
+      return json({ error: `You've asked about notes ${MAX_NOTE_ASKS_PER_DAY} times today. Try again tomorrow.` }, 429, origin);
+    }
     return notesAsk({
       origin, apiKey, notes: body.notes, message: body.message, history: body.history,
       token, userId: user.id,
@@ -263,7 +272,7 @@ export function lastWholeSentence(text) {
 
 const NOTES_SYSTEM = `You are Resurface AI, helping a medical student with one highlighted passage from a reviewed note.
 Answer the student's request about that passage. Stay with the passage and the topic it belongs to.
-Use the passage as the source. If the passage does not contain enough to answer, say what it does say, then add only standard textbook teaching that belongs with it.
+Use the passage as the source, and the section it sits in to understand what it refers to. If they do not contain enough to answer, say what they do say, then add only standard textbook teaching that belongs with it.
 If they ask you to test them, ask one question from the passage and stop. When they answer, say whether it matches the passage, give the answer, and explain it briefly.
 If they greet you or acknowledge you, reply in one short sentence and ask what they want to go through.
 Write plainly. Open with the direct answer. Use short paragraphs. Bold the two or three terms that matter most, with **double asterisks**. Use "- " bullets only for parallel points.
@@ -274,6 +283,9 @@ Formatting you may use: **bold**, "- " bullets, "1. " steps, and a blank line be
 async function notesAsk({ origin, apiKey, notes, message, history, token, userId }) {
   const passage = notes.passage.trim().slice(0, 2000);
   const topic = typeof notes.topic === "string" ? notes.topic.trim().slice(0, 120) : "";
+  /* The section the line sits in (2026-12-14), so "this" or "it" in a line
+     has something to refer to. Bounded: a long section is cut, not refused. */
+  const context = typeof notes.context === "string" ? notes.context.trim().slice(0, 6000) : "";
   const ask = typeof message === "string" ? message.trim() : "";
   if (!passage || !ask) return json({ error: "Nothing to explain." }, 400, origin);
   if (ask.length > 500) return json({ error: "Keep follow-ups under 500 characters." }, 400, origin);
@@ -288,6 +300,7 @@ async function notesAsk({ origin, apiKey, notes, message, history, token, userId
     type: "text",
     text: [
       topic ? `Topic: ${topic}` : null,
+      context && context !== passage ? `The section of the note this comes from:\n${context}` : null,
       `Highlighted passage:\n${passage}`,
       transcript ? `Conversation so far:\n${transcript}` : null,
       `Student: ${ask}`,
