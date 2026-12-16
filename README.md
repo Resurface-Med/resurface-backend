@@ -1,9 +1,11 @@
 # resurface-backend
 
-API for Resurface. Next.js on Vercel. Exists so the Anthropic key lives on a
-server instead of in a browser bundle.
+API for Resurface. Next.js 16 on Vercel. The model key lives here, not in the
+browser bundle.
 
 Related repos: `resurface-app`, `resurface-landing`.
+
+Live at **api.tryresurface.com**.
 
 ---
 
@@ -11,19 +13,16 @@ Related repos: `resurface-app`, `resurface-landing`.
 
 ```
 resurface-app (browser)
-      │  POST /api/generate  + Bearer <supabase session>
+      │  Authorization: Bearer <supabase session>
       ▼
-  this service ──┬── verifies the token with Supabase
-                 └── GEMINI_API_KEY ───▶ Gemini Flash
-                       (or ANTHROPIC_API_KEY ──▶ Claude, if no Gemini key)
-      │
-      └─ builds the system prompt server-side, so the endpoint
-         can only ever produce MBChB questions
+  this service ── verifies the token with Supabase
+               └── GEMINI_API_KEY ──▶ Gemini (gemini-3.5-flash-lite)
+                       (ANTHROPIC_API_KEY is used only when no Gemini key is set)
 ```
 
 The app parses uploads (PowerPoint, PDF, images) in the browser and sends the
-extracted content here. This service never sees a file, only the content blocks
-bound for the model.
+extracted content here. This service never sees the file, only the content
+bound for the model. The app ships no question bank.
 
 ## Running locally
 
@@ -33,33 +32,31 @@ cp .env.example .env.local
 npm run dev            # http://localhost:3001
 ```
 
-`ALLOWED_ORIGINS` must include the app's dev origin (`http://localhost:5173`) or
-the browser will block every response.
+`ALLOWED_ORIGINS` must include the app's dev origin (`http://localhost:5173`)
+or the browser will block every response. It is a union with the built-in
+list, not a replacement.
 
-## Endpoints
+## Routes the app calls
 
 | Method | Path | Notes |
 | --- | --- | --- |
-| `POST` | `/api/generate` | Generates MCQs. Requires a signed-in Supabase session. |
-| `OPTIONS` | `/api/generate` | CORS preflight. |
+| `POST` | `/api/generate` | Writes multiple-choice questions. Requires a signed-in session. |
+| `POST` | `/api/explain` | Resurface AI: why an answer was wrong, or a question about a note. Same session. |
+| `GET` | `/api/keepalive` | Wakes Postgres. Requires `Authorization: Bearer $CRON_SECRET`, not a user session. |
 
-Request body is `{ userContent, difficulty, count }`, where `userContent` is an
-array of Anthropic content blocks. `count` is clamped to 20.
+`/api/generate` takes `{ userContent, count, avoid }`. `userContent` is the
+extracted lecture. `count` is clamped to 50. `avoid` is stems already in the
+deck, so a second pass does not write the same questions.
 
-## Why the prompt is built here
+The prompt is built in this service (`lib/prompt.js`). The client cannot
+supply it, so the route can only write the questions the prompt allows.
 
-If the client sent the system prompt, anyone with the access code would have a
-free general-purpose Claude proxy. Building it server-side means the worst case
-is someone generating medical questions they didn't want.
+A few other routes live in `app/api/` (push, mail, MCP). They are not part of
+studying, and the app does not call them.
 
 ## Known gaps
 
-- **Rate limiting is in-memory** and resets whenever an instance goes cold, so
-  the per-user limit is best-effort. Upstash Redis is the fix.
-- Every request verifies the token with Supabase, which costs a round-trip.
-  Verifying the JWT signature locally would remove it.
-
-## Out of scope
-
-Not a general LLM gateway, and not a content API — the question bank still ships
-inside `resurface-app`.
+- The per-minute throttle is in memory and resets when an instance goes cold.
+  The daily generation cap is counted in Postgres.
+- Every signed-in request checks the token with Supabase (`auth.getUser`),
+  which is a round-trip. Verifying the JWT locally would remove it.
